@@ -10,12 +10,17 @@ cd "$(pwd)"
 
 echo "=== DIY-P2: merge upstream config + plugin overlay ==="
 # Rebuild .config = upstream an7581.config + release.config + our overlay.
-# kconfig.pl '+' = later files override earlier ones, so our overlay wins.
+# kconfig.pl '+' is a BINARY operator (exactly two file operands):
+#   + a b c  -> "Parse error" because the 3rd operand is left unconsumed.
+# So merge in two passes: (an7581 + release) + overlay.
 ./scripts/kconfig.pl + \
     configs/an7581.config \
-    configs/release.config \
+    configs/release.config > .config.base
+./scripts/kconfig.pl + \
+    .config.base \
     "$WS/plugins.config" > .config.new
 mv .config.new .config
+rm -f .config.base
 
 # Upstream workflow also forces these kernel debug/BTF flags for eBPF + ccache.
 sed -i '/^CONFIG_KERNEL_DEBUG_INFO_REDUCED=/d' .config
