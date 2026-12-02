@@ -1,0 +1,158 @@
+#
+# P3TERX-style builder for 烽火 HG5585F 电信版 (fiberhome_hg5585f-ct)
+# Source: wuziwei/ponwrt-ZN504-HG5585F @ master (always latest commit)
+# Keeps ALL upstream HG5585F tuning and only overlays the requested plugins.
+#
+name: Build HG5585F CT
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/wuziwei/ponwrt-ZN504-HG5585F
+  REPO_BRANCH: master
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout builder repo
+      uses: actions/checkout@v4
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force || true
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+          bzip2 ccache cmake cpio curl device-tree-compiler dwarves fastjar flex gawk gettext g++-multilib gcc-multilib \
+          git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
+          libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+          libssl-dev libtool lld llvm lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python3 \
+          python3-docutils python3-pip python3-ply python3-pyelftools python3-setuptools qemu-utils re2c rsync \
+          scons squashfs-tools subversion swig texinfo uglifyjs unzip vim wget xmlto xxd zlib1g-dev zstd
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown "$USER:$GROUPS" /workdir
+
+    - name: Clone latest upstream source
+      working-directory: /workdir
+      run: |
+        df -hT "$PWD"
+        git clone --depth 1 "$REPO_URL" -b "$REPO_BRANCH" openwrt
+        cd openwrt
+        echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+        echo "UPSTREAM_DATE=$(git log -1 --format='%ci')" >> "$GITHUB_ENV"
+        echo "upstream: $REPO_URL @ $(git rev-parse HEAD) ($(git log -1 --format='%ci'))" | tee -a "$GITHUB_STEP_SUMMARY"
+        ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+    - name: Update feeds
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a
+
+    - name: Apply upstream customization (extra packages + PON patches)
+      run: |
+        chmod +x "$GITHUB_WORKSPACE/diy-part1.sh"
+        cd openwrt
+        bash "$GITHUB_WORKSPACE/diy-part1.sh"
+
+    - name: Merge config and plugin overlay
+      run: |
+        chmod +x "$GITHUB_WORKSPACE/diy-part2.sh"
+        cd openwrt
+        bash "$GITHUB_WORKSPACE/diy-part2.sh" "$GITHUB_WORKSPACE"
+
+    - name: Download package sources
+      run: |
+        cd openwrt
+        make download -j8
+        find dl -size -1024c -exec rm -f {} +
+
+    - name: Compile firmware
+      id: compile
+      run: |
+        cd openwrt
+        echo "$(nproc) thread compile"
+        make -j"$(nproc)" || make -j1 || make -j1 V=s
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Check space usage
+      if: ${{ !cancelled() }}
+      run: df -hT
+
+    - name: Organize files
+      id: organize
+      if: ${{ steps.compile.outputs.status == 'success' && !cancelled() }}
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/output"
+        cd openwrt/bin/targets/airoha/an7581
+        echo "===== all generated images ====="
+        ls -lh
+        # Only HG5585F CT images, exclude usb-sfp variant
+        find . -maxdepth 1 -type f -name '*hg5585f-ct*' ! -name '*usb-sfp*' \
+          \( -name '*sysupgrade.itb' -o -name '*recovery.itb' -o -name '*manifest*' \) \
+          -exec cp {} "$GITHUB_WORKSPACE/output/" \;
+        cd "$GITHUB_WORKSPACE/output"
+        for f in $(ls * 2>/dev/null); do
+          [ -f "$f" ] && sha256sum "$f" > "${f}.sha256"
+        done
+        echo "===== HG5585F CT firmware ====="
+        ls -lh
+        [ -n "$(ls *.itb 2>/dev/null)" ] || { echo "ERROR: no HG5585F CT .itb produced"; exit 1; }
+        echo "FIRMWARE=$GITHUB_WORKSPACE/output" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware artifact
+      uses: actions/upload-artifact@v4
+      if: ${{ steps.organize.outputs.status == 'success' && !cancelled() }}
+      with:
+        name: HG5585F-CT-firmware
+        path: ${{ env.FIRMWARE }}/*
+        retention-days: 14
+
+    - name: Generate release tag
+      id: tag
+      if: ${{ steps.organize.outputs.status == 'success' && !cancelled() }}
+      run: |
+        echo "release_tag=$(date +'%Y.%m.%d-%H%M')" >> "$GITHUB_OUTPUT"
+
+    - name: Publish release via gh
+      if: ${{ steps.tag.outputs.release_tag && !cancelled() }}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        cd "$GITHUB_WORKSPACE"
+        tag="${{ steps.tag.outputs.release_tag }}"
+        {
+          echo "## HG5585F 电信版 固件 (fiberhome_hg5585f-ct)"
+          echo
+          echo "- 源码: \`$REPO_URL\` @ \`$UPSTREAM_SHA\` ($UPSTREAM_DATE)"
+          echo "- 分支: \`$REPO_BRANCH\`（每次构建跟随上游最新提交）"
+          echo "- 设备: 烽火 HG5585F 电信版 (AN7581, WiFi 6 MT7916, USB)"
+          echo "- 代理: Honk (eBPF 零拷贝透明代理，按需 \`honk-install\` 安装核心)"
+          echo "- 插件: DDNS (Cloudflare) / KMS (vlmcsd) / OpenList"
+          echo "- 保留上游全部定制: WED/NPU 双核快路径、MT7916 中断亲和、PON、网络调优"
+          echo
+          echo "刷机请用配套工具 xg-040g-md-auto-flash-uboot 的烽火 tab。"
+        } > release.txt
+        if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file release.txt --title "$tag"
+          gh release upload "$tag" "$FIRMWARE"/* --repo "$GITHUB_REPOSITORY" --clobber
+        else
+          gh release create "$tag" "$FIRMWARE"/* --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file release.txt
+        fi
+        gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets \
+          --jq '"release: \(.url)  assets: \([.assets[].name] | join(", "))"' \
+          | tee -a "$GITHUB_STEP_SUMMARY"
