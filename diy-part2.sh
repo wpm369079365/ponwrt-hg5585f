@@ -36,4 +36,13 @@ echo "===== target plugins ====="
 grep -E '^CONFIG_PACKAGE_(honk|luci-app-honk|luci-app-ddns|ddns-scripts|vlmcsd|luci-app-vlmcsd|openlist|luci-app-openlist|luci-app-homeproxy|sing-box)=y$' .config || true
 echo "===== proxies that must be OFF ====="
 grep -E '^(# CONFIG_PACKAGE_(luci-app-homeproxy|sing-box|sing-box-tiny) is not set)' .config || true
+echo "===== removed packages that must be OFF ====="
+grep -E '^(# CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community-zh-cn|rtp2httpd|luci-app-rtp2httpd|luci-i18n-rtp2httpd-zh-cn) is not set)' .config || true
+echo "===== sanity: these must NOT be =y ====="
+if grep -qE '^CONFIG_PACKAGE_(tailscale|rtp2httpd)=y$' .config; then
+  echo "ERROR: tailscale/rtp2httpd still enabled after overlay merge" >&2
+  grep -E '^CONFIG_PACKAGE_(tailscale|rtp2httpd)=y$' .config >&2
+  exit 1
+fi
+echo "OK: tailscale and rtp2httpd are disabled"
 echo "=== DIY-P2 done ==="
