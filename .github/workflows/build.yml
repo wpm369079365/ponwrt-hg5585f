@@ -91,11 +91,13 @@ jobs:
         sed -n '/^dns {/,/^}/p' "$F/etc/honk/config.dae"
 
         echo "--- verify: no UDP self-reference ---"
-        if grep -q "udp://127.0.0.1:53" "$F/etc/honk/config.dae"; then
+        # 只检查生效行：honk-config.dae 的注释里会解释「上游原本用
+        # udp://127.0.0.1:53」，全文 grep 会命中注释而误报。
+        if grep -vE '^[[:space:]]*#' "$F/etc/honk/config.dae" | grep -q "udp://127.0.0.1:53"; then
           echo "ERROR: DNS self-reference still present" >&2
           exit 1
         fi
-        echo "OK: no udp://127.0.0.1:53"
+        echo "OK: no udp://127.0.0.1:53 in effective config"
 
         echo "--- verify: nothing else injected (honk-core / doona / geodata must be absent) ---"
         for p in "$F/usr/bin/honk-core" "$F/etc/honk/data/doona-lite" "$F/usr/share/v2ray/geoip.dat"; do
