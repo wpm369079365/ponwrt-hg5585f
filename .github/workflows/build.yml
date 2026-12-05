@@ -13,6 +13,8 @@ env:
   REPO_URL: https://github.com/wuziwei/ponwrt-ZN504-HG5585F
   REPO_BRANCH: master
   TZ: Asia/Shanghai
+  # 内置的官方 honk-core 版本（full 变体）
+  HONK_TAG: v0.1.0-beta.7
 
 permissions:
   contents: write
@@ -68,46 +70,79 @@ jobs:
         cd openwrt
         bash "$GITHUB_WORKSPACE/diy-part1.sh"
 
-    # 只修复 honk 默认配置里的 DNS 自指循环，其余完全保持上游。
-    # honk-core / doona 面板沿用上游做法：不内置，由 honk-install 按需安装
-    # （上游固件同样不含 /usr/bin/honk-core 与 doona 目录）。
-    # geodata 也保持上游 v2ray 官方数据，不覆盖。
-    # 写入 openwrt/files/ 的内容会在 rootfs 组装阶段覆盖同名包文件。
-    - name: Install honk config with DNS self-reference fixed
+    # 用户不看 IPTV：去掉上游预置的 br-iptv 桥 / iptv 接口 / iptv 防火墙域 /
+    # rtp2httpd 预置参数 / www/iptv.m3u，以及随 tailscale 包一起被关掉后
+    # 会变成悬空服务的 files/etc/init.d/tailscale。
+    # 脚本找不到预期标记就会失败，避免上游改名后静默保留 IPTV。
+    - name: Strip IPTV (br-iptv) from the source tree
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_WORKSPACE/strip-iptv.py" "$GITHUB_WORKSPACE/openwrt"
+        echo "--- files/ 里的 IPTV 相关残留（应为空）---"
+        find "$GITHUB_WORKSPACE/openwrt/files" -iname '*iptv*' -print
+        echo "--- (以上为空即正确) ---"
+
+    # 内置官方 honk-core（full 变体）。full = Clash API + 原生 API + 内嵌 doona 面板，
+    # 所以不再外挂 doona / doona-lite 目录。
+    # 不覆盖 /etc/honk/config.dae：DNS 保持上游原样，本次不做 DNS 修复。
+    - name: Integrate official honk-core (full variant, embedded doona)
+      env:
+        HONK_ARCH: aarch64-unknown-linux-musl
+        # 官方 SHA256SUMS 之外的第二道固定校验，防止镜像/供应链替换
+        HONK_TARBALL_SHA256: 27f7ec240766f0147f309dcd46393bb8a20c7661140523a202574d89309e398d
+        HONK_BINARY_SHA256: 6f1bd42a34cd853408b786f542ac8c07c3900d17c72f1bbc160bbf1e0c9355d4
       run: |
         set -euo pipefail
         F="$GITHUB_WORKSPACE/openwrt/files"
-        mkdir -p "$F/etc/honk"
+        T="honk-core-${HONK_TAG}-${HONK_ARCH}-full.tar.gz"
+        BASE="https://github.com/daeuniverse/honk/releases/download/${HONK_TAG}"
 
-        # 上游默认 local: 'udp://127.0.0.1:53'（dnsmasq），而 honk 的 eBPF 劫持
-        # 53 端口 → 自己的查询被导回自己 → "DNS response requery cycle at 'local'"
-        # → 所有查询 SERVFAIL，表现为「一开 honk 就无法上网」。
-        # 修法：local 改为真实 DoH 上游；response fallback 由 local 改为 accept。
-        # honk-config.dae 基于上游 ROM 原文生成，仅改这两处，其余逐字保持。
-        echo "===== install fixed honk config.dae ====="
-        install -m 0600 "$GITHUB_WORKSPACE/honk-config.dae" "$F/etc/honk/config.dae"
+        mkdir -p "$F/usr/bin" /tmp/honk
+        cd /tmp/honk
+        echo "===== download $T ====="
+        curl -fsSL --retry 3 --retry-delay 5 -o "$T" "$BASE/$T"
+        curl -fsSL --retry 3 --retry-delay 5 -o SHA256SUMS "$BASE/SHA256SUMS"
 
-        echo "--- DNS block ---"
-        sed -n '/^dns {/,/^}/p' "$F/etc/honk/config.dae"
+        echo "--- verify against the official SHA256SUMS ---"
+        grep -F "  $T" SHA256SUMS
+        echo "$(grep -F "  $T" SHA256SUMS | awk '{print $1}')  $T" | sha256sum -c -
+        echo "--- verify against the pinned tarball hash ---"
+        echo "${HONK_TARBALL_SHA256}  $T" | sha256sum -c -
 
-        echo "--- verify: no UDP self-reference ---"
-        # 只检查生效行：honk-config.dae 的注释里会解释「上游原本用
-        # udp://127.0.0.1:53」，全文 grep 会命中注释而误报。
-        if grep -vE '^[[:space:]]*#' "$F/etc/honk/config.dae" | grep -q "udp://127.0.0.1:53"; then
-          echo "ERROR: DNS self-reference still present" >&2
-          exit 1
-        fi
-        echo "OK: no udp://127.0.0.1:53 in effective config"
+        echo "--- tarball contents (full 内嵌 doona + doona-lite 两套面板) ---"
+        tar tzf "$T"
+        tar -xzf "$T"
+        core="$(find /tmp/honk -type f -name honk-core | head -n1)"
+        [ -n "$core" ] || { echo "ERROR: honk-core not found in tarball" >&2; exit 1; }
 
-        echo "--- verify: nothing else injected (honk-core / doona / geodata must be absent) ---"
-        for p in "$F/usr/bin/honk-core" "$F/etc/honk/data/doona-lite" "$F/usr/share/v2ray/geoip.dat"; do
+        echo "--- verify the binary against the pinned hash ---"
+        echo "${HONK_BINARY_SHA256}  $core" | sha256sum -c -
+
+        install -m 0755 "$core" "$F/usr/bin/honk-core"
+        ln -sfn honk-core "$F/usr/bin/honk"
+
+        echo "--- overlay result ---"
+        ls -l "$F/usr/bin/honk-core" "$F/usr/bin/honk"
+        echo "honk-core: $(wc -c < "$F/usr/bin/honk-core") bytes"
+
+        echo "--- verify: full 内嵌面板，未外挂 doona ---"
+        for p in "$F/etc/honk/data/doona" "$F/etc/honk/data/doona-lite"; do
           if [ -e "$p" ]; then
-            echo "ERROR: unexpected file in overlay: $p" >&2
+            echo "ERROR: external doona present: $p" >&2
             exit 1
           fi
         done
-        echo "OK: overlay only contains /etc/honk/config.dae"
-        find "$F" -type f | sed "s|$F|files|"
+        echo "OK: no external doona directory"
+
+        echo "--- verify: DNS 保持上游，未覆盖 config.dae ---"
+        if [ -e "$F/etc/honk/config.dae" ]; then
+          echo "ERROR: /etc/honk/config.dae overlay present; DNS must stay upstream" >&2
+          exit 1
+        fi
+        echo "OK: config.dae comes from the honk package (upstream default)"
+
+        echo "--- overlay 内容 ---"
+        find "$F" -type f -o -type l | sed "s|$F|files|" | sort
 
     - name: Merge config and plugin overlay
       run: |
@@ -182,14 +217,19 @@ jobs:
           echo "- 源码: \`$REPO_URL\` @ \`$UPSTREAM_SHA\` ($UPSTREAM_DATE)"
           echo "- 分支: \`$REPO_BRANCH\`（每次构建跟随上游最新提交）"
           echo "- 设备: 烽火 HG5585F 电信版 (AN7581, WiFi 6 MT7916, USB)"
-          echo "- 代理: Honk (eBPF 零拷贝透明代理，与上游一致：核心不内置，用 \`honk-install\` 按需安装)"
-          echo "- 面板: http://192.168.1.1:9527/ (doona 由 \`honk-install\` 安装)"
+          echo "- 代理: Honk (eBPF 零拷贝透明代理)"
+          echo "- 内核: **内置官方 honk-core \`${HONK_TAG}\` full 变体**（Clash API + 原生 API + 内嵌 doona 面板）"
+          echo "  \`/usr/bin/honk-core\` + \`/usr/bin/honk\` 已在固件内，无需再跑 \`honk-install\`；"
+          echo "  full 变体自带内嵌面板，**未外挂 doona / doona-lite 目录**"
+          echo "- 面板: http://192.168.1.1:9527/ （首次访问创建管理员）"
           echo "- 规则数据: 与上游一致（v2ray 官方 geoip/geosite）"
           echo "- 插件: DDNS (Cloudflare) / KMS (vlmcsd) / OpenList"
           echo "- 移除: tailscale、rtp2httpd（上游默认启用，本构建关闭）"
-          echo "- 修复: honk 默认配置 DNS 自指循环（上游 \`local: udp://127.0.0.1:53\` 会导致"
-          echo "  eBPF 把自身查询导回自己，全部 SERVFAIL，即「一开 honk 就无法上网」）；"
-          echo "  改为 DoH 上游 + response fallback: accept"
+          echo "- 移除: **IPTV**（上游预置的 \`br-iptv\` 桥 / \`iptv\` 接口 / \`iptv\` 防火墙域 /"
+          echo "  rtp2httpd 预置参数 / \`www/iptv.m3u\` 全部剔除）"
+          echo "- DNS: **保持上游默认未改动**（\`local: udp://127.0.0.1:53\`）。"
+          echo "  注意 honk 的 eBPF 会劫持 53 端口，该默认值会让自身查询被导回自己而全部 SERVFAIL；"
+          echo "  启用 honk 前需自行把 \`local\` 改成真实 DoH 上游并把 \`response fallback\` 改为 \`accept\`"
           echo "- 保留上游全部定制: WED/NPU 双核快路径、MT7916 中断亲和、PON、网络调优"
           echo
           echo "刷机请用配套工具 xg-040g-md-auto-flash-uboot 的烽火 tab。"

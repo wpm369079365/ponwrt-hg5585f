@@ -38,11 +38,18 @@ echo "===== proxies that must be OFF ====="
 grep -E '^(# CONFIG_PACKAGE_(luci-app-homeproxy|sing-box|sing-box-tiny) is not set)' .config || true
 echo "===== removed packages that must be OFF ====="
 grep -E '^(# CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community-zh-cn|rtp2httpd|luci-app-rtp2httpd|luci-i18n-rtp2httpd-zh-cn) is not set)' .config || true
+echo "===== IPTV packages that must be OFF ====="
+grep -E '^(# CONFIG_PACKAGE_(luci-app-iptv|luci-i18n-iptv-zh-cn|msd_lite|luci-app-msd_lite|luci-i18n-msd_lite-zh-cn|udpxy|luci-app-udpxy|igmpproxy) is not set)' .config || true
 echo "===== sanity: these must NOT be =y ====="
-if grep -qE '^CONFIG_PACKAGE_(tailscale|rtp2httpd)=y$' .config; then
-  echo "ERROR: tailscale/rtp2httpd still enabled after overlay merge" >&2
-  grep -E '^CONFIG_PACKAGE_(tailscale|rtp2httpd)=y$' .config >&2
+if grep -qE '^CONFIG_PACKAGE_(tailscale|rtp2httpd|msd_lite|udpxy|igmpproxy|luci-app-iptv|luci-app-msd_lite|luci-app-udpxy)=y$' .config; then
+  echo "ERROR: tailscale/rtp2httpd/IPTV packages still enabled after overlay merge" >&2
+  grep -E '^CONFIG_PACKAGE_(tailscale|rtp2httpd|msd_lite|udpxy|igmpproxy|luci-app-iptv|luci-app-msd_lite|luci-app-udpxy)=y$' .config >&2
   exit 1
 fi
-echo "OK: tailscale and rtp2httpd are disabled"
+echo "OK: tailscale, rtp2httpd and the IPTV packages are disabled"
+echo "===== sanity: honk must still be ON ====="
+for p in honk luci-app-honk; do
+  grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || { echo "ERROR: CONFIG_PACKAGE_${p} is not =y" >&2; exit 1; }
+done
+echo "OK: honk + luci-app-honk are enabled"
 echo "=== DIY-P2 done ==="
