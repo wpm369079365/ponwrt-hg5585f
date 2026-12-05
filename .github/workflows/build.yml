@@ -115,8 +115,24 @@ jobs:
         install -m 0644 geoip.dat   "$F/usr/share/v2ray/geoip.dat"
         install -m 0644 geosite.dat "$F/usr/share/v2ray/geosite.dat"
 
+        # 用修好 DNS 自指循环的 config.dae 覆盖上游骨架。
+        # 上游默认 local: 'udp://127.0.0.1:53'（dnsmasq），而 honk 的 eBPF 劫持
+        # 53 端口 → 自己的查询被导回自己 → "DNS response requery cycle at 'local'"
+        # → 所有查询 SERVFAIL，表现为「一开 honk 就无法上网」。
+        # 修法：local 改为真实 DoH 上游；response fallback 由 local 改为 accept。
+        # 仅改 DNS，其余保持上游骨架（无订阅/无节点，fallback: direct）。
+        echo "===== install fixed honk config.dae ====="
+        install -m 0600 "$GITHUB_WORKSPACE/honk-config.dae" "$F/etc/honk/config.dae"
+        echo "--- DNS block in overlay config ---"
+        sed -n '/^dns {/,/^}/p' "$F/etc/honk/config.dae"
+        if grep -q "udp://127.0.0.1:53" "$F/etc/honk/config.dae"; then
+          echo "ERROR: DNS self-reference still present in overlay config" >&2
+          exit 1
+        fi
+        echo "OK: no udp://127.0.0.1:53 in overlay config"
+
         echo "===== overlay contents ====="
-        ls -la "$F/usr/bin/honk-core" "$F/usr/share/v2ray/"
+        ls -la "$F/usr/bin/honk-core" "$F/usr/share/v2ray/" "$F/etc/honk/config.dae"
         echo "doona entries: $(find "$F/etc/honk/data/doona-lite" -type f | wc -l)"
         du -sh "$F"
 
