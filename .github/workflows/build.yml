@@ -68,73 +68,44 @@ jobs:
         cd openwrt
         bash "$GITHUB_WORKSPACE/diy-part1.sh"
 
-    # 内置官方 honk-core + doona 完整版面板，并用 MetaCubeX geodata 替换
-    # OpenWrt v2ray-geoip/geosite 包的数据。v2ray 官方 geosite.dat 不含
-    # gfw 分类，会导致 honk 的 domain(geosite:gfw) 规则展开为零条而永不命中。
+    # 只修复 honk 默认配置里的 DNS 自指循环，其余完全保持上游。
+    # honk-core / doona 面板沿用上游做法：不内置，由 honk-install 按需安装
+    # （上游固件同样不含 /usr/bin/honk-core 与 doona 目录）。
+    # geodata 也保持上游 v2ray 官方数据，不覆盖。
     # 写入 openwrt/files/ 的内容会在 rootfs 组装阶段覆盖同名包文件。
-    - name: Fetch official honk-core, doona and MetaCubeX geodata
+    - name: Install honk config with DNS self-reference fixed
       run: |
         set -euo pipefail
-        HONK_TAG=v0.1.0-beta.7
-        DOONA_VER=0.1.0-rc.8
-        PKG_ARCH=aarch64
-        OV="$GITHUB_WORKSPACE/overlay"
-        rm -rf "$OV"; mkdir -p "$OV"
-        cd "$OV"
-
-        echo "===== download honk-core ${HONK_TAG} (${PKG_ARCH}, native-api) ====="
-        curl -fsSL --retry 3 -o honk.tar.gz \
-          "https://github.com/daeuniverse/honk/releases/download/${HONK_TAG}/honk-core-${HONK_TAG}-${PKG_ARCH}-unknown-linux-musl-native-api.tar.gz"
-
-        echo "===== download doona ${DOONA_VER} (full, not lite) ====="
-        curl -fsSL --retry 3 -o doona.tar.gz \
-          "https://github.com/Zakkaus/doona/releases/download/v${DOONA_VER}/doona-${DOONA_VER}.tar.gz"
-
-        echo "===== download MetaCubeX geodata ====="
-        curl -fsSL --retry 3 -o geoip.dat \
-          "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.dat"
-        curl -fsSL --retry 3 -o geosite.dat \
-          "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geosite.dat"
-
         F="$GITHUB_WORKSPACE/openwrt/files"
-        mkdir -p "$F/usr/bin" "$F/etc/honk/data" "$F/usr/share/v2ray"
+        mkdir -p "$F/etc/honk"
 
-        tar xzf honk.tar.gz
-        install -m 0755 honk-core-*/honk-core "$F/usr/bin/honk-core"
-
-        # 完整版 doona（含图表/外观/链配置等，152 项；lite 仅 86 项）
-        # 目录结构与 lite 一致，均为根目录直接 ./assets/，可直接替换。
-        # 目录名沿用 doona-lite：PonWrt 默认 config.dae 写的是
-        # ui: '/etc/honk/data/doona-lite'，沿用可免去覆盖配置文件的改动。
-        mkdir -p "$F/etc/honk/data/doona-lite"
-        tar xzf doona.tar.gz -C "$F/etc/honk/data/doona-lite"
-
-        # /usr/share/honk/{geoip,geosite}.dat 是指向 ../v2ray/ 的符号链接，
-        # 因此覆盖 v2ray 目录下的实体文件即可让 honk 读到含 gfw 的数据，
-        # 且不额外占用 rootfs 空间。
-        install -m 0644 geoip.dat   "$F/usr/share/v2ray/geoip.dat"
-        install -m 0644 geosite.dat "$F/usr/share/v2ray/geosite.dat"
-
-        # 用修好 DNS 自指循环的 config.dae 覆盖上游骨架。
         # 上游默认 local: 'udp://127.0.0.1:53'（dnsmasq），而 honk 的 eBPF 劫持
         # 53 端口 → 自己的查询被导回自己 → "DNS response requery cycle at 'local'"
         # → 所有查询 SERVFAIL，表现为「一开 honk 就无法上网」。
         # 修法：local 改为真实 DoH 上游；response fallback 由 local 改为 accept。
-        # 仅改 DNS，其余保持上游骨架（无订阅/无节点，fallback: direct）。
+        # honk-config.dae 基于上游 ROM 原文生成，仅改这两处，其余逐字保持。
         echo "===== install fixed honk config.dae ====="
         install -m 0600 "$GITHUB_WORKSPACE/honk-config.dae" "$F/etc/honk/config.dae"
-        echo "--- DNS block in overlay config ---"
+
+        echo "--- DNS block ---"
         sed -n '/^dns {/,/^}/p' "$F/etc/honk/config.dae"
+
+        echo "--- verify: no UDP self-reference ---"
         if grep -q "udp://127.0.0.1:53" "$F/etc/honk/config.dae"; then
-          echo "ERROR: DNS self-reference still present in overlay config" >&2
+          echo "ERROR: DNS self-reference still present" >&2
           exit 1
         fi
-        echo "OK: no udp://127.0.0.1:53 in overlay config"
+        echo "OK: no udp://127.0.0.1:53"
 
-        echo "===== overlay contents ====="
-        ls -la "$F/usr/bin/honk-core" "$F/usr/share/v2ray/" "$F/etc/honk/config.dae"
-        echo "doona entries: $(find "$F/etc/honk/data/doona-lite" -type f | wc -l)"
-        du -sh "$F"
+        echo "--- verify: nothing else injected (honk-core / doona / geodata must be absent) ---"
+        for p in "$F/usr/bin/honk-core" "$F/etc/honk/data/doona-lite" "$F/usr/share/v2ray/geoip.dat"; do
+          if [ -e "$p" ]; then
+            echo "ERROR: unexpected file in overlay: $p" >&2
+            exit 1
+          fi
+        done
+        echo "OK: overlay only contains /etc/honk/config.dae"
+        find "$F" -type f | sed "s|$F|files|"
 
     - name: Merge config and plugin overlay
       run: |
@@ -209,10 +180,14 @@ jobs:
           echo "- 源码: \`$REPO_URL\` @ \`$UPSTREAM_SHA\` ($UPSTREAM_DATE)"
           echo "- 分支: \`$REPO_BRANCH\`（每次构建跟随上游最新提交）"
           echo "- 设备: 烽火 HG5585F 电信版 (AN7581, WiFi 6 MT7916, USB)"
-          echo "- 代理: 官方 Honk v0.1.0-beta.7 (eBPF 零拷贝透明代理，核心已内置，开箱即用)"
-          echo "- 面板: doona 完整版 v0.1.0-rc.8 (http://192.168.1.1:9527/)"
-          echo "- 规则数据: MetaCubeX geoip/geosite（含 gfw 分类，v2ray 官方包不含）"
+          echo "- 代理: Honk (eBPF 零拷贝透明代理，与上游一致：核心不内置，用 \`honk-install\` 按需安装)"
+          echo "- 面板: http://192.168.1.1:9527/ (doona 由 \`honk-install\` 安装)"
+          echo "- 规则数据: 与上游一致（v2ray 官方 geoip/geosite）"
           echo "- 插件: DDNS (Cloudflare) / KMS (vlmcsd) / OpenList"
+          echo "- 移除: tailscale、rtp2httpd（上游默认启用，本构建关闭）"
+          echo "- 修复: honk 默认配置 DNS 自指循环（上游 \`local: udp://127.0.0.1:53\` 会导致"
+          echo "  eBPF 把自身查询导回自己，全部 SERVFAIL，即「一开 honk 就无法上网」）；"
+          echo "  改为 DoH 上游 + response fallback: accept"
           echo "- 保留上游全部定制: WED/NPU 双核快路径、MT7916 中断亲和、PON、网络调优"
           echo
           echo "刷机请用配套工具 xg-040g-md-auto-flash-uboot 的烽火 tab。"
