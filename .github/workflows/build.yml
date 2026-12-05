@@ -68,15 +68,15 @@ jobs:
         cd openwrt
         bash "$GITHUB_WORKSPACE/diy-part1.sh"
 
-    # 内置官方 honk-core + doona-lite 面板，并用 MetaCubeX geodata 替换
+    # 内置官方 honk-core + doona 完整版面板，并用 MetaCubeX geodata 替换
     # OpenWrt v2ray-geoip/geosite 包的数据。v2ray 官方 geosite.dat 不含
     # gfw 分类，会导致 honk 的 domain(geosite:gfw) 规则展开为零条而永不命中。
     # 写入 openwrt/files/ 的内容会在 rootfs 组装阶段覆盖同名包文件。
-    - name: Fetch official honk-core, doona-lite and MetaCubeX geodata
+    - name: Fetch official honk-core, doona and MetaCubeX geodata
       run: |
         set -euo pipefail
         HONK_TAG=v0.1.0-beta.7
-        DOONA_VER=0.1.0-rc.7
+        DOONA_VER=0.1.0-rc.8
         PKG_ARCH=aarch64
         OV="$GITHUB_WORKSPACE/overlay"
         rm -rf "$OV"; mkdir -p "$OV"
@@ -86,9 +86,9 @@ jobs:
         curl -fsSL --retry 3 -o honk.tar.gz \
           "https://github.com/daeuniverse/honk/releases/download/${HONK_TAG}/honk-core-${HONK_TAG}-${PKG_ARCH}-unknown-linux-musl-native-api.tar.gz"
 
-        echo "===== download doona-lite ${DOONA_VER} ====="
+        echo "===== download doona ${DOONA_VER} (full, not lite) ====="
         curl -fsSL --retry 3 -o doona.tar.gz \
-          "https://github.com/Zakkaus/doona/releases/download/v${DOONA_VER}/doona-lite-${DOONA_VER}.tar.gz"
+          "https://github.com/Zakkaus/doona/releases/download/v${DOONA_VER}/doona-${DOONA_VER}.tar.gz"
 
         echo "===== download MetaCubeX geodata ====="
         curl -fsSL --retry 3 -o geoip.dat \
@@ -102,6 +102,10 @@ jobs:
         tar xzf honk.tar.gz
         install -m 0755 honk-core-*/honk-core "$F/usr/bin/honk-core"
 
+        # 完整版 doona（含图表/外观/链配置等，152 项；lite 仅 86 项）
+        # 目录结构与 lite 一致，均为根目录直接 ./assets/，可直接替换。
+        # 目录名沿用 doona-lite：PonWrt 默认 config.dae 写的是
+        # ui: '/etc/honk/data/doona-lite'，沿用可免去覆盖配置文件的改动。
         mkdir -p "$F/etc/honk/data/doona-lite"
         tar xzf doona.tar.gz -C "$F/etc/honk/data/doona-lite"
 
@@ -113,7 +117,7 @@ jobs:
 
         echo "===== overlay contents ====="
         ls -la "$F/usr/bin/honk-core" "$F/usr/share/v2ray/"
-        echo "doona-lite entries: $(find "$F/etc/honk/data/doona-lite" -type f | wc -l)"
+        echo "doona entries: $(find "$F/etc/honk/data/doona-lite" -type f | wc -l)"
         du -sh "$F"
 
     - name: Merge config and plugin overlay
@@ -190,7 +194,7 @@ jobs:
           echo "- 分支: \`$REPO_BRANCH\`（每次构建跟随上游最新提交）"
           echo "- 设备: 烽火 HG5585F 电信版 (AN7581, WiFi 6 MT7916, USB)"
           echo "- 代理: 官方 Honk v0.1.0-beta.7 (eBPF 零拷贝透明代理，核心已内置，开箱即用)"
-          echo "- 面板: doona-lite v0.1.0-rc.7 (http://192.168.1.1:9527/)"
+          echo "- 面板: doona 完整版 v0.1.0-rc.8 (http://192.168.1.1:9527/)"
           echo "- 规则数据: MetaCubeX geoip/geosite（含 gfw 分类，v2ray 官方包不含）"
           echo "- 插件: DDNS (Cloudflare) / KMS (vlmcsd) / OpenList"
           echo "- 保留上游全部定制: WED/NPU 双核快路径、MT7916 中断亲和、PON、网络调优"
